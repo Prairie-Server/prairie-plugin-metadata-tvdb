@@ -1,6 +1,6 @@
 {
   "plugin_id": "prairie.tvdb",
-  "version": "1.5.2",
+  "version": "1.6.2",
   "checksum": "__CHECKSUM__",
   "prairie_api_version": "v1",
   "presentation": {
@@ -49,7 +49,8 @@
           "series": 2,
           "season": 2,
           "episode": 2
-        }
+        },
+        "episode_orders": true
       }
     },
     {
