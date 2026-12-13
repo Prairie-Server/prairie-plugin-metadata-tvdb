@@ -1,11 +1,15 @@
 package main
 
-import "testing"
+import (
+	"testing"
+
+	publicmanifest "github.com/prairie-server/prairie-plugin-sdk/pkg/pluginsdk/manifest"
+)
 
 func TestManifestDeclaresMetadataProxySetting(t *testing.T) {
-	m, err := loadManifest()
+	m, err := publicmanifest.Load(manifestJSON)
 	if err != nil {
-		t.Fatalf("loadManifest: %v", err)
+		t.Fatalf("manifest.Load: %v", err)
 	}
 	var found bool
 	for _, s := range m.GetGlobalConfigSchema() {

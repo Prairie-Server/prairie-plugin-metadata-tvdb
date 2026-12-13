@@ -3,15 +3,17 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/structpb"
+
 	pluginv1 "github.com/prairie-server/prairie-plugin-sdk/pkg/pluginproto/prairie/plugin/v1"
 	pluginsdkruntime "github.com/prairie-server/prairie-plugin-sdk/pkg/pluginsdk/runtime"
-	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/prairie-server/prairie-plugin-metadata-tvdb/metadata"
 	"github.com/prairie-server/prairie-plugin-metadata-tvdb/models"
@@ -85,12 +87,12 @@ func TestImageRecordMetadataIncludesArtworkTextSignal(t *testing.T) {
 	}
 }
 
-func TestRuntimeServerConfigure_NoOp(t *testing.T) {
-	server := &runtimeServer{provider: provider.NewProvider()}
+func TestMetadataServerConfigure_NoOp(t *testing.T) {
+	server := &metadataServer{provider: provider.NewProvider()}
 
-	_, err := server.Configure(context.Background(), &pluginv1.ConfigureRequest{})
+	err := server.configure(context.Background(), nil)
 	if err != nil {
-		t.Fatalf("Configure() returned error: %v", err)
+		t.Fatalf("configure() returned error: %v", err)
 	}
 
 	p, err := server.providerForRequest()
@@ -132,7 +134,7 @@ func TestApiKeyFromConfig(t *testing.T) {
 	}
 }
 
-func TestRuntimeServerConfigure_ApiKey(t *testing.T) {
+func TestMetadataServerConfigure_ApiKey(t *testing.T) {
 	var loginKeys []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -152,17 +154,15 @@ func TestRuntimeServerConfigure_ApiKey(t *testing.T) {
 	defer server.Close()
 
 	client := provider.NewClient("old-key", 1000)
-	rs := &runtimeServer{provider: provider.NewProviderWithClient(client)}
+	rs := &metadataServer{provider: provider.NewProviderWithClient(client)}
 
 	apiKeyValue := mustStruct(t, map[string]any{"value": "from-config"})
-	_, err := rs.Configure(context.Background(), &pluginv1.ConfigureRequest{
-		Config: []*pluginv1.ConfigEntry{{
-			Key:   "api_key",
-			Value: apiKeyValue,
-		}},
-	})
+	err := rs.configure(context.Background(), []*pluginv1.ConfigEntry{{
+		Key:   "api_key",
+		Value: apiKeyValue,
+	}})
 	if err != nil {
-		t.Fatalf("Configure() error = %v", err)
+		t.Fatalf("configure() error = %v", err)
 	}
 	// Configure resets the transport to direct TVDB (no metadata proxy), so
 	// point the client at the test server afterwards.
@@ -180,14 +180,14 @@ func TestRuntimeServerConfigure_ApiKey(t *testing.T) {
 	}
 }
 
-func TestRuntimeServerConfigure_NilRequestAndProvider(t *testing.T) {
-	rs := &runtimeServer{provider: provider.NewProvider()}
-	if _, err := rs.Configure(context.Background(), nil); err != nil {
+func TestMetadataServerConfigure_NilRequestAndProvider(t *testing.T) {
+	rs := &metadataServer{provider: provider.NewProvider()}
+	if err := rs.configure(context.Background(), nil); err != nil {
 		t.Fatalf("nil request error = %v", err)
 	}
 
-	nilProvider := &runtimeServer{}
-	if _, err := nilProvider.Configure(context.Background(), &pluginv1.ConfigureRequest{}); err != nil {
+	nilProvider := &metadataServer{}
+	if err := nilProvider.configure(context.Background(), nil); err != nil {
 		t.Fatalf("nil provider error = %v", err)
 	}
 }
@@ -223,14 +223,14 @@ func TestMetadataProxyURLFromConfig(t *testing.T) {
 	}
 }
 
-func TestRuntimeServerConfigure_RejectsInvalidProxyURL(t *testing.T) {
-	server := &runtimeServer{provider: provider.NewProvider()}
+func TestMetadataServerConfigure_RejectsInvalidProxyURL(t *testing.T) {
+	server := &metadataServer{provider: provider.NewProvider()}
 
-	_, err := server.Configure(context.Background(), &pluginv1.ConfigureRequest{
-		Config: []*pluginv1.ConfigEntry{metadataProxyEntry(t, map[string]any{"enabled": true, "url": "metadata.example.org"})},
+	err := server.configure(context.Background(), []*pluginv1.ConfigEntry{
+		metadataProxyEntry(t, map[string]any{"enabled": true, "url": "metadata.example.org"}),
 	})
 	if err == nil {
-		t.Fatal("Configure() accepted a proxy URL without a scheme")
+		t.Fatal("configure() accepted a proxy URL without a scheme")
 	}
 }
 
@@ -271,71 +271,27 @@ func mustStruct(t *testing.T, value map[string]any) *structpb.Struct {
 	return s
 }
 
-func TestLoadManifestAndGetManifest(t *testing.T) {
-	original := version
-	version = "8.8.8-test"
-	t.Cleanup(func() { version = original })
-	manifest, err := loadManifest()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if manifest.GetVersion() != "8.8.8-test" || len(manifest.GetChecksum()) != 64 {
-		t.Fatalf("manifest version/checksum = %q %q", manifest.GetVersion(), manifest.GetChecksum())
-	}
-	rs := &runtimeServer{manifest: manifest, provider: provider.NewProvider()}
-	resp, err := rs.GetManifest(context.Background(), &pluginv1.GetManifestRequest{})
-	if err != nil || resp.GetManifest() != manifest {
-		t.Fatalf("GetManifest err=%v", err)
-	}
-}
-
-func TestLoadManifestErrorPaths(t *testing.T) {
-	originalManifest := manifestJSON
-	originalExecutable := osExecutable
-	originalReadFile := osReadFile
-	t.Cleanup(func() {
-		manifestJSON = originalManifest
-		osExecutable = originalExecutable
-		osReadFile = originalReadFile
-	})
-
-	manifestJSON = []byte(`{`)
-	if _, err := loadManifest(); err == nil {
-		t.Fatal("expected invalid manifest error")
-	}
-	manifestJSON = originalManifest
-
-	osExecutable = func() (string, error) {
-		return "", errors.New("no executable")
-	}
-	if _, err := loadManifest(); err == nil {
-		t.Fatal("expected executable error")
-	}
-	osExecutable = originalExecutable
-
-	osReadFile = func(string) ([]byte, error) {
-		return nil, errors.New("read failed")
-	}
-	if _, err := loadManifest(); err == nil {
-		t.Fatal("expected read executable error")
-	}
-}
-
-func TestMainWiresRuntimeServers(t *testing.T) {
-	originalServe := runtimeServe
-	t.Cleanup(func() { runtimeServe = originalServe })
+func TestMainWiresManifestServers(t *testing.T) {
+	originalServe := serveManifest
+	t.Cleanup(func() { serveManifest = originalServe })
 
 	called := false
-	runtimeServe = func(cfg pluginsdkruntime.ServeConfig) {
+	serveManifest = func(manifestBytes []byte, _ string, servers pluginsdkruntime.CapabilityServers, options ...pluginsdkruntime.ServeManifestOption) {
 		called = true
-		if cfg.Servers.Runtime == nil || cfg.Servers.MetadataProvider == nil || cfg.Servers.ImageResolver == nil {
-			t.Fatalf("missing runtime servers: %#v", cfg.Servers)
+		if len(manifestBytes) == 0 {
+			t.Fatal("manifest bytes were empty")
+		}
+		if servers.MetadataProvider == nil || servers.ImageResolver == nil {
+			t.Fatalf("missing capability servers: %#v", servers)
+		}
+		if len(options) != 2 {
+			t.Fatalf("options = %d, want episode orders and configure", len(options))
 		}
 	}
 
 	main()
 	if !called {
-		t.Fatal("runtimeServe was not called")
+		t.Fatal("serveManifest was not called")
 	}
 }
 
@@ -384,7 +340,7 @@ func TestMetadataServerRPCSurface(t *testing.T) {
 	defer server.Close()
 	client := provider.NewClient("test-key", 1000)
 	client.SetBaseURL(server.URL)
-	ms := &metadataServer{runtime: &runtimeServer{provider: provider.NewProviderWithClient(client)}}
+	ms := &metadataServer{provider: provider.NewProviderWithClient(client)}
 
 	search, err := ms.Search(context.Background(), &pluginv1.SearchMetadataRequest{Query: "Show", ItemType: "series", Language: "en"})
 	if err != nil || len(search.GetResults()) != 1 {
@@ -442,7 +398,7 @@ func TestMetadataServerPropagatesProviderErrors(t *testing.T) {
 
 	client := provider.NewClient("test-key", 1000)
 	client.SetBaseURL(server.URL)
-	ms := &metadataServer{runtime: &runtimeServer{provider: provider.NewProviderWithClient(client)}}
+	ms := &metadataServer{provider: provider.NewProviderWithClient(client)}
 
 	if _, err := ms.Search(context.Background(), &pluginv1.SearchMetadataRequest{Query: "x", ItemType: "series"}); err == nil {
 		t.Fatal("expected search error")
@@ -521,4 +477,37 @@ func TestMainHelpers(t *testing.T) {
 		}
 	}()
 	_ = structFromMap(map[string]any{"bad": make(chan int)})
+}
+
+func TestEpisodeOrderingUnknownToSeriesIsNotFound(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/login":
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": map[string]any{"token": "t"}})
+		case "/series/500/extended":
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": map[string]any{
+				"id": 500,
+				"seasons": []map[string]any{
+					{"id": 11, "number": 1, "type": map[string]any{"id": 1, "type": "official", "name": "Aired Order"}},
+				},
+			}})
+		default:
+			t.Errorf("unexpected request: %s", r.URL.String())
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	client := provider.NewClient("test-key", 1000)
+	client.SetBaseURL(server.URL)
+	ms := &metadataServer{provider: provider.NewProviderWithClient(client)}
+
+	_, err := ms.GetSeasons(context.Background(), &pluginv1.GetSeasonsRequest{SeriesProviderId: "500", Ordering: "dvd"})
+	if status.Code(err) != codes.NotFound {
+		t.Errorf("GetSeasons error = %v, want NOT_FOUND", err)
+	}
+	_, err = ms.GetEpisodes(context.Background(), &pluginv1.GetEpisodesRequest{SeriesProviderId: "500", SeasonNumber: 1, Ordering: "dvd"})
+	if status.Code(err) != codes.NotFound {
+		t.Errorf("GetEpisodes error = %v, want NOT_FOUND", err)
+	}
 }

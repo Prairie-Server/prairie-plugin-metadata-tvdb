@@ -362,24 +362,6 @@ func TestClientAdditionalErrorBranches(t *testing.T) {
 	})
 }
 
-func TestEpisodesCachePurge(t *testing.T) {
-	t.Parallel()
-	c := NewClient("test-key", 1000)
-	c.episodesCache = map[string]episodesCacheEntry{}
-	for i := 0; i < episodesCacheMaxEntries; i++ {
-		c.episodesCache[string(rune(i))] = episodesCacheEntry{
-			data: &seriesEpisodes{}, fetchedAt: time.Now().Add(-episodesCacheTTL - time.Second),
-		}
-	}
-	c.storeEpisodesCache("fresh", &seriesEpisodes{})
-	if _, ok := c.lookupEpisodesCache("fresh"); !ok {
-		t.Fatal("fresh missing")
-	}
-	if _, ok := c.lookupEpisodesCache("missing"); ok {
-		t.Fatal("unexpected hit")
-	}
-}
-
 func TestClientAuthenticateFailuresAnd401Refresh(t *testing.T) {
 	t.Parallel()
 
